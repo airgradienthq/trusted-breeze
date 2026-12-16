@@ -1,0 +1,38 @@
+services:
+  trusted-breeze:
+    build: .
+    image: 'trusted-breeze:${IMAGE_TAG:-latest}'
+    container_name: trusted-breeze
+    restart: unless-stopped
+    env_file:
+      - ./.env
+    environment:
+      VALKEY_HOST: breeze-valkey
+      VALKEY_PORT: '6379'
+    depends_on:
+      - breeze-valkey
+    expose:
+      - '3010'
+    networks:
+      - external-data-network
+      - internal-network
+
+  breeze-valkey:
+    image: valkey/valkey:9.0.1
+    restart: unless-stopped
+    command: ["valkey-server", "--appendonly", "yes"]
+    volumes:
+      - valkey-data:/data
+    networks:
+      - internal-network
+
+volumes:
+  valkey-data:
+
+networks:
+  internal-network:
+    internal: true
+  external-data-network:
+    external: true
+    name: '${DATASOURCE_DOCKER_NETWORK:?Set DATASOURCE_DOCKER_NETWORK to an existing Docker network}'
+
