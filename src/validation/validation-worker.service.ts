@@ -1,12 +1,26 @@
-import { Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import {
+  Inject,
+  Injectable,
+  Logger,
+  OnApplicationBootstrap,
+  OnApplicationShutdown,
+} from '@nestjs/common';
+import { ConfigType } from '@nestjs/config';
+import validationConfig from 'src/config/validation.config';
+import { NEIGHBOR_CACHE_TABLE } from 'src/database/contract';
 import { DatabaseService } from 'src/database/database.service';
 import { NeighborService } from 'src/neighbors/neighbor.service';
 import { Pm25OutlierAlgorithmService } from './pm25-outlier-algorithm.service';
-import { ValidationQueueService } from './validation-queue.service';
 import { PendingMeasurement, ValidationResult } from './validation.types';
 
-type QueuedReading = PendingMeasurement & { listVersion: string | null };
+// JS Dates round to milliseconds. Keep the exact PostgreSQL key when draining
+// older rows whose timestamps have microseconds.
+type CheckedReading = ValidationResult & { groupHash: string; timestampKey: string };
+type StagedReading = PendingMeasurement & {
+  timestampKey: string;
+  neighborIds: number[];
+  groupHash: string;
+};
 
 const sleep = (milliseconds: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
@@ -17,9 +31,8 @@ export class ValidationWorkerService implements OnApplicationBootstrap, OnApplic
   private running = false;
 
   constructor(
-    private readonly config: ConfigService,
+    @Inject(validationConfig.KEY) private readonly config: ConfigType<typeof validationConfig>,
     private readonly database: DatabaseService,
-    private readonly queue: ValidationQueueService,
     private readonly neighbors: NeighborService,
     private readonly algorithm: Pm25OutlierAlgorithmService,
   ) {}
@@ -46,42 +59,29 @@ export class ValidationWorkerService implements OnApplicationBootstrap, OnApplic
   }
 
   private async processNextBatch(): Promise<void> {
-    const batchSize = this.config.getOrThrow<number>('OUTLIER_WORKER_BATCH_SIZE');
-    const pollInterval = this.config.getOrThrow<number>('OUTLIER_WORKER_POLL_INTERVAL_MS');
-    let measurements: QueuedReading[] = [];
+    const batchSize = this.config.workerBatchSize;
+    const pollInterval = this.config.workerPollIntervalMs;
 
-    try {
-      const keys = await this.queue.pop(batchSize);
-      if (keys.length > 0) measurements = await this.fetchPendingByQueueKeys(keys);
-    } catch (error) {
-      this.logger.warn(`Valkey queue read failed: ${(error as Error).message}`);
+    if (!this.neighbors.ready) {
+      await sleep(pollInterval);
+      return;
     }
 
-    if (measurements.length === 0) {
-      if (!this.config.getOrThrow<boolean>('OUTLIER_WORKER_DB_SCAN_ENABLED')) {
-        await sleep(pollInterval);
-        return;
-      }
-      measurements = await this.fetchPendingByDbScan(batchSize);
-      if (measurements.length === 0) {
-        await sleep(pollInterval);
-        return;
-      }
+    const measurements = await this.fetchPending(batchSize);
+    if (!measurements.length) {
+      await sleep(pollInterval);
+      return;
     }
 
-    const results: ValidationResult[] = [];
-    const deferred: PendingMeasurement[] = [];
+    const results: CheckedReading[] = [];
     for (const measurement of measurements) {
+      const { neighborIds, groupHash, timestampKey } = measurement;
       try {
-        const neighborIds =
-          measurement.listVersion === null
-            ? null
-            : await this.neighbors.getNeighbors(measurement.locationId, measurement.listVersion);
-        if (neighborIds === null) {
-          deferred.push(measurement);
-          continue;
-        }
-        results.push(await this.algorithm.validate(measurement, neighborIds));
+        results.push({
+          ...(await this.algorithm.validate(measurement, neighborIds)),
+          groupHash,
+          timestampKey,
+        });
       } catch (error) {
         this.logger.warn(
           `Validation failed for ${measurement.locationId}:${measurement.measuredAt.toISOString()}: ${(error as Error).message}`,
@@ -90,126 +90,58 @@ export class ValidationWorkerService implements OnApplicationBootstrap, OnApplic
           locationId: measurement.locationId,
           measuredAt: measurement.measuredAt,
           status: 'FAILED',
+          groupHash,
+          timestampKey,
           isPm25Outlier: false,
         });
       }
     }
 
     await this.persistResults(results);
-    if (deferred.length) {
-      await this.queue.enqueue(deferred);
-      await sleep(pollInterval);
-    }
     this.logger.debug(`Processed ${results.length} measurements`);
   }
 
-  private parseQueueKey(key: string): { locationId: number; measuredAtMs: number } | null {
-    const parts = key.split(':');
-    if (parts.length !== 2) return null;
-    const locationId = Number(parts[0]);
-    const measuredAtMs = Number(parts[1]);
-    return Number.isFinite(locationId) && Number.isFinite(measuredAtMs)
-      ? { locationId, measuredAtMs }
-      : null;
+  private async fetchPending(limit: number): Promise<StagedReading[]> {
+    // An inner join keeps absent targets from blocking the oldest-first scan.
+    return this.database.readings
+      .query()
+      .alias('m')
+      .join(`${NEIGHBOR_CACHE_TABLE} as n`, 'm.location_id', 'n.location_id')
+      .select(
+        'm.location_id',
+        'm.measured_at',
+        'm.pm25',
+        'n.neighbor_ids',
+        'n.group_hash',
+        this.database.db.raw('m.measured_at::text AS timestamp_key'),
+      )
+      .where('m.validation_status', 'PENDING')
+      .orderBy(['m.created_at', 'm.location_id', 'm.measured_at'])
+      .limit(limit)
+      .castTo<StagedReading[]>();
   }
 
-  private async fetchPendingByQueueKeys(keys: string[]): Promise<QueuedReading[]> {
-    const parsed = keys
-      .map((key) => this.parseQueueKey(key))
-      .filter((value): value is { locationId: number; measuredAtMs: number } => value !== null);
-    if (parsed.length === 0) return [];
-
-    const result = await this.database.query<{
-      locationId: number;
-      measuredAt: Date;
-      pm25: number | null;
-      listVersion: string | null;
-    }>(
-      `
-        WITH input AS (
-          SELECT *
-          FROM unnest($1::int[], $2::bigint[]) AS item(location_id, measured_at_ms)
-        )
-        SELECT
-          m.location_id AS "locationId",
-          m.measured_at AS "measuredAt",
-          m.pm25, n.list_version AS "listVersion"
-        FROM public.measurement m
-        LEFT JOIN public.trusted_breeze_neighbors n ON n.location_id = m.location_id
-        JOIN input i
-          ON m.location_id = i.location_id
-         AND m.measured_at = (to_timestamp(i.measured_at_ms / 1000.0) AT TIME ZONE 'UTC')
-        WHERE m.validation_status = 'PENDING';
-      `,
-      [parsed.map((value) => value.locationId), parsed.map((value) => value.measuredAtMs)],
-    );
-    return this.toMeasurements(result.rows);
-  }
-
-  private async fetchPendingByDbScan(limit: number): Promise<QueuedReading[]> {
-    const result = await this.database.query<{
-      locationId: number;
-      measuredAt: Date;
-      pm25: number | null;
-      listVersion: string | null;
-    }>(
-      `
-        SELECT
-          m.location_id AS "locationId",
-          m.measured_at AS "measuredAt",
-          m.pm25, n.list_version AS "listVersion"
-        FROM public.measurement m
-        JOIN public.trusted_breeze_neighbors n ON n.location_id = m.location_id
-        WHERE validation_status = 'PENDING'
-        ORDER BY created_at ASC
-        LIMIT $1;
-      `,
-      [limit],
-    );
-    return this.toMeasurements(result.rows);
-  }
-
-  private toMeasurements(
-    rows: Array<{
-      locationId: number;
-      measuredAt: Date;
-      pm25: number | null;
-      listVersion: string | null;
-    }>,
-  ): QueuedReading[] {
-    return rows.map((row) => ({
-      locationId: Number(row.locationId),
-      listVersion: row.listVersion,
-      measuredAt: new Date(row.measuredAt),
-      pm25: row.pm25 === null ? null : Number(row.pm25),
-    }));
-  }
-
-  private async persistResults(results: ValidationResult[]): Promise<void> {
-    if (results.length === 0) return;
-    const tuples = results
-      .map((_, index) => {
-        const offset = index * 4;
-        return `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4})`;
-      })
-      .join(', ');
-    const params = results.flatMap((result) => [
-      result.locationId,
-      result.measuredAt,
-      result.status,
-      result.isPm25Outlier,
-    ]);
+  private async persistResults(results: CheckedReading[]): Promise<void> {
     await this.database.query(
       `
-        UPDATE public.measurement AS m
-        SET
-          validation_status = value.status::validation_status_enum,
-          is_pm25_outlier = value.is_pm25_outlier::boolean
-        FROM (VALUES ${tuples}) AS value(location_id, measured_at, status, is_pm25_outlier)
-        WHERE m.location_id = value.location_id::int4
-          AND m.measured_at = value.measured_at::timestamp;
+        UPDATE ${this.database.staging} AS m
+        SET validation_status = v.status::${this.database.statusType},
+            is_pm25_outlier = v.outlier, validated_at = now() AT TIME ZONE 'UTC'
+        FROM unnest(?::int[],?::timestamp[],?::text[],?::boolean[],?::text[])
+          v(location_id,measured_at,status,outlier,group_hash)
+        JOIN ${NEIGHBOR_CACHE_TABLE} n USING (location_id,group_hash)
+        JOIN ${this.database.locations} l ON l.location_id = n.location_id
+          AND l.comparison_group = n.comparison_group
+        WHERE m.location_id = v.location_id AND m.measured_at = v.measured_at
+          AND m.validation_status = 'PENDING' AND m.copied_at IS NULL
       `,
-      params,
+      [
+        results.map((r) => r.locationId),
+        results.map((r) => r.timestampKey),
+        results.map((r) => r.status),
+        results.map((r) => r.isPm25Outlier),
+        results.map((r) => r.groupHash),
+      ],
     );
   }
 }

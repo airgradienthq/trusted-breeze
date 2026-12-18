@@ -1,5 +1,6 @@
-import { Injectable } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import { Inject, Injectable } from '@nestjs/common';
+import { ConfigType } from '@nestjs/config';
+import validationConfig from 'src/config/validation.config';
 import { DatabaseService } from 'src/database/database.service';
 import { PendingMeasurement, ValidationResult } from './validation.types';
 
@@ -7,7 +8,7 @@ import { PendingMeasurement, ValidationResult } from './validation.types';
 export class Pm25OutlierAlgorithmService {
   constructor(
     private readonly database: DatabaseService,
-    private readonly config: ConfigService,
+    @Inject(validationConfig.KEY) private readonly config: ConfigType<typeof validationConfig>,
   ) {}
 
   async validate(measurement: PendingMeasurement, neighbors: number[]): Promise<ValidationResult> {
@@ -35,7 +36,7 @@ export class Pm25OutlierAlgorithmService {
     const pm25 = measurement.pm25;
     if (pm25 === null || pm25 === undefined) return false;
 
-    const hardMax = this.config.getOrThrow<number>('OUTLIER_PM25_HARD_MAX');
+    const hardMax = this.config.pm25HardMax;
     if (hardMax > 0 && pm25 >= hardMax) return true;
     if (await this.checkSameValueOutlier(measurement)) return true;
     return this.checkSpatialOutlier(measurement, neighbors);
@@ -44,15 +45,15 @@ export class Pm25OutlierAlgorithmService {
   private async checkSameValueOutlier(measurement: PendingMeasurement): Promise<boolean> {
     const pm25 = measurement.pm25;
     if (pm25 === null || pm25 === undefined) return false;
-    if (!this.config.getOrThrow<boolean>('OUTLIER_ENABLE_SAME_VALUE_CHECK')) return false;
-    if (pm25 === 0 && !this.config.getOrThrow<boolean>('OUTLIER_SAME_VALUE_INCLUDE_ZERO')) {
+    if (!this.config.enableSameValueCheck) return false;
+    if (pm25 === 0 && !this.config.sameValueIncludeZero) {
       return false;
     }
-    if (pm25 !== 0 && pm25 < this.config.getOrThrow<number>('OUTLIER_SAME_VALUE_MIN_VALUE')) {
+    if (pm25 !== 0 && pm25 < this.config.sameValueMinValue) {
       return false;
     }
 
-    const hours = this.config.getOrThrow<number>('OUTLIER_SAME_VALUE_WINDOW_HOURS');
+    const hours = this.config.sameValueWindowHours;
     const windowStart = new Date(measurement.measuredAt.getTime() - hours * 3_600_000);
     const result = await this.database.query<{
       n: number;
@@ -61,22 +62,22 @@ export class Pm25OutlierAlgorithmService {
     }>(
       `
         SELECT COUNT(*)::int AS n, MIN(pm25) AS min_pm25, MAX(pm25) AS max_pm25
-        FROM public.measurement
-        WHERE location_id = $1
+        FROM ${this.database.staging}
+        WHERE location_id = ?
           AND validation_status != 'FAILED'
           AND pm25 IS NOT NULL
-          AND measured_at >= $2
-          AND measured_at < $3;
+          AND measured_at >= ?
+          AND measured_at < ?;
       `,
       [measurement.locationId, windowStart, measurement.measuredAt],
     );
 
     const row = result.rows[0];
-    if (!row || Number(row.n) < this.config.getOrThrow<number>('OUTLIER_SAME_VALUE_MIN_COUNT')) {
+    if (!row || Number(row.n) < this.config.sameValueMinCount) {
       return false;
     }
     if (row.min_pm25 === null || row.max_pm25 === null) return false;
-    const tolerance = this.config.getOrThrow<number>('OUTLIER_SAME_VALUE_TOLERANCE');
+    const tolerance = this.config.sameValueTolerance;
     return Number(row.max_pm25) <= pm25 + tolerance && Number(row.min_pm25) >= pm25 - tolerance;
   }
 
@@ -87,24 +88,22 @@ export class Pm25OutlierAlgorithmService {
     const pm25 = measurement.pm25;
     if (pm25 === null || pm25 === undefined || neighborIds.length === 0) return false;
 
-    const intervalHours = this.config.getOrThrow<number>('OUTLIER_MEASURED_AT_INTERVAL_HOURS');
+    const intervalHours = this.config.measuredAtIntervalHours;
     const windowMs = intervalHours * 3_600_000;
-    const storedFilter = this.config.getOrThrow<boolean>(
-      'OUTLIER_USE_STORED_OUTLIER_FLAG_FOR_NEIGHBORS',
-    )
+    const storedFilter = this.config.useStoredOutlierFlagForNeighbors
       ? "AND m.validation_status = 'COMPLETED' AND m.is_pm25_outlier = false"
       : '';
     const result = await this.database.query<{ pm25: number }>(
       `
         SELECT DISTINCT ON (m.location_id) m.location_id, m.pm25
-        FROM public.measurement m
-        WHERE m.location_id = ANY($1::int[])
+        FROM ${this.database.staging} m
+        WHERE m.location_id = ANY(?::int[])
           AND m.validation_status != 'FAILED'
           ${storedFilter}
           AND m.pm25 IS NOT NULL
-          AND m.measured_at BETWEEN $2::timestamp AND $3::timestamp
+          AND m.measured_at BETWEEN ?::timestamp AND ?::timestamp
         ORDER BY m.location_id,
-          ABS(EXTRACT(EPOCH FROM (m.measured_at - $4::timestamp))) ASC;
+          ABS(EXTRACT(EPOCH FROM (m.measured_at - ?::timestamp))) ASC;
       `,
       [
         neighborIds,
@@ -118,20 +117,20 @@ export class Pm25OutlierAlgorithmService {
     if (values.length === 0) return false;
     values.sort((a, b) => a - b);
     const baseline = this.calculateRobustBaseline(values);
-    const minNearbyCount = this.config.getOrThrow<number>('OUTLIER_MIN_NEARBY_COUNT');
+    const minNearbyCount = this.config.minNearbyCount;
     const sparsityFactor =
       values.length >= minNearbyCount ? 1 : Math.sqrt(minNearbyCount / values.length);
-    const zScoreThreshold = this.config.getOrThrow<number>('OUTLIER_Z_SCORE_THRESHOLD');
+    const zScoreThreshold = this.config.zScoreThreshold;
 
     if (
-      baseline.center >= this.config.getOrThrow<number>('OUTLIER_Z_SCORE_MIN_MEAN') &&
+      baseline.center >= this.config.zScoreMinMean &&
       baseline.scale !== null &&
       baseline.scale > 0
     ) {
       return Math.abs((pm25 - baseline.center) / baseline.scale) > zScoreThreshold * sparsityFactor;
     }
 
-    const absoluteThreshold = this.config.getOrThrow<number>('OUTLIER_ABSOLUTE_THRESHOLD');
+    const absoluteThreshold = this.config.absoluteThreshold;
     const threshold =
       baseline.scale !== null && baseline.scale > 0
         ? Math.max(absoluteThreshold, zScoreThreshold * baseline.scale)

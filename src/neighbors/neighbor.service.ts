@@ -1,33 +1,53 @@
-import { Injectable } from '@nestjs/common';
-import { createHash } from 'node:crypto';
-import { ValkeyService } from 'src/valkey/valkey.service';
+import {
+  Inject,
+  Injectable,
+  Logger,
+  OnApplicationBootstrap,
+  OnApplicationShutdown,
+} from '@nestjs/common';
+import { ConfigType } from '@nestjs/config';
+import neighborsConfig from 'src/config/neighbors.config';
+import { DatabaseService } from 'src/database/database.service';
 import { NeighborRepository } from './neighbor.repository';
 
-const CACHE_TTL_SECONDS = 7 * 24 * 60 * 60;
-
 @Injectable()
-export class NeighborService {
+export class NeighborService implements OnApplicationBootstrap, OnApplicationShutdown {
+  private readonly logger = new Logger(NeighborService.name);
+  private timer?: NodeJS.Timeout;
+  private active = false;
+  ready = false;
+
   constructor(
-    private readonly valkey: ValkeyService,
     private readonly repository: NeighborRepository,
+    private readonly database: DatabaseService,
+    @Inject(neighborsConfig.KEY) private readonly config: ConfigType<typeof neighborsConfig>,
   ) {}
 
-  async getNeighbors(locationId: number, version: string): Promise<number[] | null> {
-    const cached = await this.valkey.get(this.key(locationId, version));
-    if (cached !== null) return JSON.parse(cached) as number[];
-    const ids = await this.repository.getNeighborIds(locationId);
-    if (ids !== null) await this.store(locationId, ids);
-    return ids;
+  onApplicationBootstrap(): void {
+    this.timer = setInterval(() => void this.tick(), this.config.refreshIntervalMs);
+    void this.tick();
   }
 
-  async store(locationId: number, ids: number[]): Promise<void> {
-    // The PostgreSQL view uses the same fingerprint. Late deliveries cannot
-    // overwrite another revision, including a list loaded on a concurrent miss.
-    const version = createHash('sha256').update(ids.join(',')).digest('hex');
-    await this.valkey.set(this.key(locationId, version), JSON.stringify(ids), CACHE_TTL_SECONDS);
+  onApplicationShutdown(): void {
+    clearInterval(this.timer);
   }
 
-  private key(locationId: number, version: string): string {
-    return `neighbors:${locationId}:${version}`;
+  async tick(): Promise<void> {
+    if (this.active) return;
+    this.active = true;
+    try {
+      await this.repository.refresh();
+      this.ready = true;
+    } catch (error) {
+      this.ready = false;
+      this.logger.error('Could not refresh neighbor lists', error as Error);
+    }
+    try {
+      await this.database.removeExpiredCopies();
+    } catch (error) {
+      this.logger.error('Could not expire copied readings', error as Error);
+    } finally {
+      this.active = false;
+    }
   }
 }

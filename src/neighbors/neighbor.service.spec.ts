@@ -1,38 +1,20 @@
-import { createHash } from 'node:crypto';
+import neighborsConfig from 'src/config/neighbors.config';
 import { NeighborService } from './neighbor.service';
 
-const version = (ids: number[]) => createHash('sha256').update(ids.join(',')).digest('hex');
-
-function setup() {
-  const cache = new Map<string, string>();
-  const valkey = {
-    get: jest.fn(async (key: string) => cache.get(key) ?? null),
-    set: jest.fn(async (key: string, value: string) => cache.set(key, value)),
+it('pauses validation on failed snapshots and retries without overlapping maintenance', async () => {
+  const repository = {
+    refresh: jest
+      .fn()
+      .mockRejectedValueOnce(new Error('view unavailable'))
+      .mockResolvedValue(undefined),
   };
-  const repository = { getNeighborIds: jest.fn() };
-  return { service: new NeighborService(valkey as never, repository as never), repository };
-}
-
-describe('NeighborService', () => {
-  it('uses the published list selected by the database even after a delayed older update', async () => {
-    const { service, repository } = setup();
-    await service.store(12, []);
-    await service.store(12, [2, 3]);
-    await expect(service.getNeighbors(12, version([]))).resolves.toEqual([]);
-    expect(repository.getNeighborIds).not.toHaveBeenCalled();
-  });
-
-  it('loads and caches the saved list on a miss', async () => {
-    const { service, repository } = setup();
-    repository.getNeighborIds.mockResolvedValue([3]);
-    await expect(service.getNeighbors(12, version([3]))).resolves.toEqual([3]);
-    await expect(service.getNeighbors(12, version([3]))).resolves.toEqual([3]);
-    expect(repository.getNeighborIds).toHaveBeenCalledTimes(1);
-  });
-
-  it('distinguishes a missing list from a list with zero neighbours', async () => {
-    const { service, repository } = setup();
-    repository.getNeighborIds.mockResolvedValue(null);
-    await expect(service.getNeighbors(12, version([]))).resolves.toBeNull();
-  });
+  const db = { removeExpiredCopies: jest.fn() };
+  const service = new NeighborService(repository as never, db as never, neighborsConfig());
+  jest.spyOn((service as any).logger, 'error').mockImplementation();
+  await Promise.all([service.tick(), service.tick()]);
+  expect(repository.refresh).toHaveBeenCalledTimes(1);
+  expect(service.ready).toBe(false);
+  await service.tick();
+  expect(service.ready).toBe(true);
+  expect(db.removeExpiredCopies).toHaveBeenCalledTimes(2);
 });

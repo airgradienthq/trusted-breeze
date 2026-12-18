@@ -1,4 +1,16 @@
 services:
+  db-migrate:
+    image: 'trusted-breeze:${IMAGE_TAG:-latest}'
+    command: npx knex migrate:latest --knexfile knexfile.ts
+    restart: on-failure
+    env_file:
+      - ./.env
+    volumes:
+      - ./database:/app/database:ro
+      - ./knexfile.ts:/app/knexfile.ts:ro
+    networks:
+      - external-data-network
+
   trusted-breeze:
     build: .
     image: 'trusted-breeze:${IMAGE_TAG:-latest}'
@@ -7,31 +19,17 @@ services:
     env_file:
       - ./.env
     environment:
-      VALKEY_HOST: breeze-valkey
-      VALKEY_PORT: '6379'
+      IMAGE_TAG: '${IMAGE_TAG:-latest}'
+      PORT: '${PORT:-3010}'
     depends_on:
-      - breeze-valkey
-    expose:
-      - '3010'
+      db-migrate:
+        condition: service_completed_successfully
+    ports:
+      - '127.0.0.1:${PORT:-3010}:${PORT:-3010}'
     networks:
       - external-data-network
-      - internal-network
-
-  breeze-valkey:
-    image: valkey/valkey:9.0.1
-    restart: unless-stopped
-    command: ["valkey-server", "--appendonly", "yes"]
-    volumes:
-      - valkey-data:/data
-    networks:
-      - internal-network
-
-volumes:
-  valkey-data:
 
 networks:
-  internal-network:
-    internal: true
   external-data-network:
     external: true
     name: '${DATASOURCE_DOCKER_NETWORK:?Set DATASOURCE_DOCKER_NETWORK to an existing Docker network}'

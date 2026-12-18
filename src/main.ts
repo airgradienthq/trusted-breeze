@@ -1,17 +1,18 @@
-import { Logger, ValidationPipe } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import { Logger } from '@nestjs/common';
+import { ConfigType } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
+import appConfig from './config/app.config';
+import { setupSwagger } from './config/swagger.config';
+
+process.env.TZ = 'UTC';
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule);
-  const config = app.get(ConfigService);
-  app.useGlobalPipes(
-    new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }),
-  );
+  const settings = app.get<ConfigType<typeof appConfig>>(appConfig.KEY);
+  const { host, port } = settings;
   app.enableShutdownHooks();
-  const host = config.getOrThrow<string>('HOST');
-  const port = config.getOrThrow<number>('PORT');
+  setupSwagger(app, settings);
   await app.listen(port, host);
   new Logger('Bootstrap').log(`Trusted Breeze listening on ${host}:${port}`);
 }
