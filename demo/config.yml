@@ -1,0 +1,38 @@
+# Restart the demo after editing this file to apply your settings.
+
+simulation:
+  # Choose how long the Sample Data Source App runs.
+  #   realtime    Generate history, then send live batches until you stop the demo.
+  #   historical  Generate history once, report the validation results and exit.
+  mode: realtime
+
+  # Number of monitoring locations. Each produces one reading per interval.
+  # Use a whole number of 1 or more. Use at least 2 for spatial comparisons.
+  locations: 30
+
+  # Hours of past readings to generate per location when the demo starts.
+  # Use any number greater than 0. For example, 0.5 gives 30 minutes and 72 gives 3 days.
+  historyHours: 72
+
+  # Seconds between readings in the historical data and between live batches.
+  # Use a whole number of 1 or more. For example, 5 gives a fast demo and 300 gives 5 minutes.
+  intervalSeconds: 300
+
+  # Starting value for the random sequence. Use a whole number from 0 to 4294967295.
+  # Keep the seed and other settings fixed to reproduce the same sequence of PM2.5 values.
+  seed: 42
+
+anomalies:
+  # Choose which patterns the generator introduces into the PM2.5 readings.
+  #   normal   Generate ordinary variation only. This option ignores rate.
+  #   spikes   Set selected readings to 1,000 µg/m³ to test the upper limit.
+  #   stuck    Repeat 18 µg/m³ at the same location across consecutive readings.
+  #   spatial  Set selected readings to 150 µg/m³ to test differences from nearby locations.
+  #   missing  Leave the PM2.5 value empty (null) on selected readings.
+  #   mixed    Combine spikes, stuck values, spatial deviations and missing values.
+  scenario: mixed
+
+  # Target fraction of readings that receive a simulated anomaly.
+  # Use a number from 0 to 1 inclusive. Examples are 0 (none), 0.05 (5%) and 1 (all).
+  # Trusted Breeze may flag a different fraction, especially for missing or stuck values.
+  rate: 0.05
