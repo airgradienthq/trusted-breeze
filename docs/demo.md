@@ -8,13 +8,11 @@ docker compose -f demo/compose.demo.yml up --build --attach data-source-app
 
 The [Sample Data Source App](../demo/data-source-app) uses a temporary PostgreSQL database with PostGIS. Compose runs the Trusted Breeze migrations and starts the worker automatically.
 
-By default, the app generates 72 hours of readings for 30 locations (25,920 readings), then sends the first live batch immediately and another every five minutes. The terminal shows how many readings Trusted Breeze flags in each batch.
+By default, the app generates 72 hours of readings for 30 locations (25,920 readings), then sends the first live batch immediately and another every five minutes. After validation, the terminal shows the total flagged and a breakdown by scenario for both the history and each live batch. Each breakdown includes only the scenarios present in that batch.
 
 In historical mode, the Sample Data Source App exits after reporting the results. Trusted Breeze and PostgreSQL keep running.
 
-In the default realtime demo, location 1 varies normally for 24 hours, then reports 18 µg/m³ for 48 hours. Those 576 identical readings establish the history for the first live check. The worker can flag the first live reading as stuck even when the history summary shows zero stuck readings flagged.
-
-This example requires at least 48 hours of history, at least 24 samples in that window, and an anomaly rate high enough to cover the sequence at one location.
+In the default realtime demo, location 1 varies normally for 12 hours, then reports 18 µg/m³ every five minutes for 60 hours. The summary shows `stuck | 144 of 144 flagged`. It counts only readings with at least 24 prior values in the last 48 hours, all matching the current value. The first 576 repeats still have varying values in that window, so they count only toward the overall totals.
 
 ## Stop and clean up
 
@@ -42,4 +40,4 @@ For a short live run, set `simulation.historyHours` to `0.1` and `simulation.int
 | `anomalies.scenario` | `mixed` | Choose `normal`, `spikes`, `stuck`, `spatial`, `missing` or `mixed`. |
 | `anomalies.rate` | `0.05` | Target fraction of injected anomalies, from 0 to 1. The normal scenario ignores this setting. |
 
-The history summary compares injected scenarios with actual flags. Missing values receive no outlier flag, and the stuck-value check needs at least 24 prior readings by default.
+The history summary compares injected scenarios with actual flags. Missing values receive no outlier flag.
