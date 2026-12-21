@@ -1,6 +1,6 @@
 # PostgreSQL integration contract
 
-Use PostgreSQL with PostGIS, UTC timestamps and one shared database. The Knex CLI runs TypeScript migrations separately from the application. Objection maps model properties such as `locationId` to `location_id`. Bulk validation and PostGIS calculations use parameterized SQL on the same Knex pool.
+Use the Data Source App’s PostgreSQL database with PostGIS enabled and timestamps in UTC. The Knex CLI runs TypeScript migrations separately from the application. Objection maps model properties such as `locationId` to `location_id`. Bulk validation and PostGIS calculations use parameterized SQL on the same Knex pool.
 
 ## Installation
 
@@ -12,9 +12,9 @@ Use PostgreSQL with PostGIS, UTC timestamps and one shared database. The Knex CL
    npx knex migrate:latest --knexfile knexfile.ts
    ```
 
-   For Docker Compose, follow the [first installation steps](../README.md#first-installation) to build the tagged image and run `db-migrate`. The Knex CLI creates `trusted_breeze` before recording migrations in `trusted_breeze.schema_migrations`. The consumer keeps its own migration history.
+   For Docker Compose, follow the [first installation steps](deployment.md#first-installation) to build the tagged image and run `db-migrate`. The Knex CLI creates `trusted_breeze` before recording migrations in `trusted_breeze.schema_migrations`. The consumer keeps its own migration history.
 3. Install the consumer's location view and any extra staging columns. Keep extra columns nullable or supply defaults for the consumer's inserts.
-4. Start the service with the same connection settings. Keep the configured relation names consistent across migrations and runtime. When you [start or update Trusted Breeze](../README.md#start-or-update-trusted-breeze), Compose waits for `db-migrate` to apply pending migrations.
+4. Start the service with the same connection settings. Keep the configured relation names consistent across migrations and runtime. When you [start or update Trusted Breeze](deployment.md#start-or-update-trusted-breeze), Compose waits for `db-migrate` to apply pending migrations.
 
 When both applications share a login, they have the same database privileges. The separate schemas organize the tables. Each application is responsible for limiting its writes to the operations described below.
 
