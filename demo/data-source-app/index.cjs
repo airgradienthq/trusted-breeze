@@ -34,7 +34,15 @@ async function collect(db) {
     UPDATE demo.readings r SET is_pm25_outlier = c.is_pm25_outlier
     FROM completed c
     WHERE r.location_id = c.location_id AND r.measured_at = c.measured_at
-    RETURNING r.batch, r.scenario, r.is_pm25_outlier
+    RETURNING r.batch, r.scenario, r.is_pm25_outlier,
+      -- Score stuck readings against the generated history, independently of the worker's flag.
+      CASE WHEN r.scenario = 'stuck' THEN (
+        SELECT count(p.pm25) >= 24 AND bool_and(p.pm25 = r.pm25)
+        FROM demo.readings p
+        WHERE p.location_id = r.location_id
+          AND p.measured_at >= r.measured_at - interval '48 hours'
+          AND p.measured_at < r.measured_at
+      ) ELSE true END AS eligible
   `);
   const failures = await db.query(
     "SELECT 1 FROM trusted_breeze.measurement_staging WHERE validation_status = 'FAILED' LIMIT 1",
@@ -46,20 +54,23 @@ async function collect(db) {
 function recordResult(pending, row) {
   const result = pending.get(row.batch);
   result.validated++;
+  if (row.is_pm25_outlier) result.flagged++;
+
   const counts = result.byScenario.get(row.scenario) ?? { total: 0, flagged: 0 };
-  counts.total++;
-  if (row.is_pm25_outlier) {
-    result.flagged++;
-    counts.flagged++;
+  if (row.eligible) {
+    counts.total++;
+    if (row.is_pm25_outlier) counts.flagged++;
   }
   result.byScenario.set(row.scenario, counts);
+
   if (result.validated !== result.total) return;
 
   console.log(`${result.name} | Validated ${result.total} readings | Flagged ${result.flagged}`);
-  if (row.batch === 0) {
-    for (const [scenario, counts] of result.byScenario) {
-      console.log(`  ${scenario} | ${counts.flagged} of ${counts.total} flagged`);
-    }
+  for (const [scenario, counts] of result.byScenario) {
+    const summary = counts.total
+      ? `${counts.flagged} of ${counts.total} flagged`
+      : 'insufficient history';
+    console.log(`  ${scenario} | ${summary}`);
   }
   pending.delete(row.batch);
 }

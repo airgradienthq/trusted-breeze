@@ -53,19 +53,22 @@ function createGenerator({ seed, locations, steps, interval, historyMs, rate, sc
   const stuckCount = Math.ceil(stuckRate * total);
   const otherRate = stuckRate === 1 ? 0 : (rate - stuckRate) / (1 - stuckRate);
 
-  // Count samples inside the worker's 48-hour window, even for uneven intervals.
-  const lookbackMs = 48 * 3600000;
-  const windowSteps = steps - Math.ceil((historyMs - lookbackMs) / interval);
+  // Count samples back from the first live batch, including uneven intervals.
+  const samplesInLastHours = (hours) => steps - Math.ceil((historyMs - hours * 3600000) / interval);
+  const windowSteps = samplesInLastHours(48);
+  // Add 12 hours of detectable stuck readings when the simulation can fit them.
+  const extendedSteps = samplesInLastHours(60);
+  const showHistoryFlags = historyMs >= 60 * 3600000 && rate * total >= extendedSteps;
   const prepareStuck =
     mode === 'realtime' &&
     stuckRate > 0 &&
-    historyMs >= lookbackMs &&
+    historyMs >= 48 * 3600000 &&
     windowSteps >= 24 &&
     rate * total >= windowSteps;
 
   // Keep location 1 normal before it gets stuck. Use the remaining anomaly
   // budget for the other locations so the default target stays at 5%.
-  const historyStuckCount = Math.max(windowSteps, stuckCount);
+  const historyStuckCount = Math.max(showHistoryFlags ? extendedSteps : windowSteps, stuckCount);
   const available = total - Math.max(steps, historyStuckCount);
   const historyOtherRate = available > 0 ? (rate * total - historyStuckCount) / available : 0;
 
